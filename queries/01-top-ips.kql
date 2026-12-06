@@ -1,7 +1,9 @@
-// Top 10 IPs hitting the website, excluding my own visits
+// Top 10 IPs hitting the website, excluding my own visits.
+// Replace <my-home-ip> with your own IP before running.
+let MyIP = "<my-home-ip>";
 WebAccessLogs_CL
 | extend ClientIP = extract(@"^(\S+)", 1, RawData)
-| where ClientIP != "50.80.90.225"
+| where ClientIP != MyIP
 | summarize Requests = count() by ClientIP
 | order by Requests desc
 | take 10
