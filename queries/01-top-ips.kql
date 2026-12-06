@@ -1,0 +1,7 @@
+// Top 10 IPs hitting the website, excluding my own visits
+WebAccessLogs_CL
+| extend ClientIP = extract(@"^(\S+)", 1, RawData)
+| where ClientIP != "50.80.90.225"
+| summarize Requests = count() by ClientIP
+| order by Requests desc
+| take 10
