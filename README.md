@@ -1,115 +1,166 @@
-# Azure Cost Guardrails 💸
+# 🛡️ Azure Sentinel SIEM Lab
 
-> 🚧 **In progress:** Phase 1 guardrails and all three workloads are live. Phase 2 (Logic App summary + Static Web App dashboard) and a full Bicep deployment are next.
+A working **Microsoft Sentinel** SIEM that monitors a live, internet-facing Azure VM. Real bots hit this server every day; this lab collects their traffic, hunts through it with **KQL**, enriches findings with threat intelligence, and (next) turns the hunts into **MITRE ATT&CK**-mapped detection rules.
 
-## The business problem
-Most businesses don't find out they overspent on the cloud until the bill arrives. Charges are hard to trace back to a project, and cost reports list technical service names instead of anything a business owner can act on.
+> **Status:** 🚧 In progress. Data collection and threat hunting are live; detection rules and incident response are next.
 
-**Azure Cost Guardrails** shows a business where its cloud money goes, in plain categories like *Website*, *Backups* and *Monitoring*, and warns them before spending gets out of hand.
+The monitored website comes from my [Azure Cost Guardrails](https://github.com/powerup33/azure-cost-guardrails) project: an Ubuntu VM serving a static page from an nginx Docker container, with only port 80 open.
 
-## Architecture
-![Architecture diagram](docs/architecture.png)
+---
 
-All resources are deployed in **East US** and organized into one resource group per business category:
+## 📌 Why I built this
 
-| Resource group | `category` tag | What runs there |
+Within **2 minutes** of my test website going live, an internet scanner found it. In the first **6 days**, the server received **1,892 requests**, and **717 of them (38%)** were bots hunting for passwords and config files (`.env`, `/admin/config.php`, `.git`, backups).
+
+I first found these by reading raw logs by hand. This lab does what a SOC does instead: collect the logs centrally, query them, and detect the behavior automatically.
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+    Bots[Internet scanners and bots] -->|HTTP :80| VM
+
+    subgraph Azure[Azure subscription]
+        subgraph VM[Ubuntu VM - East US]
+            Nginx[nginx Docker container] -->|volume mount| LogFile[/opt/nginx-logs/access.log/]
+            AMA[Azure Monitor Agent] -->|reads| LogFile
+        end
+        AMA -->|Data collection rule| LAW[(Log Analytics workspace<br/>Central US)]
+        ActivityLog[Azure Activity log] -->|Diagnostic setting| LAW
+        LAW --> Sentinel[Microsoft Sentinel]
+    end
+
+    Sentinel --> Defender[Microsoft Defender portal<br/>hunting, rules, incidents]
+```
+
+![Data collection rule: VM to custom log table to workspace](screenshots/00-dcr-visualizer.png)
+
+---
+
+## 🛠️ Technologies
+
+| Area | Tools |
+|---|---|
+| SIEM | Microsoft Sentinel, Microsoft Defender portal (unified SecOps) |
+| Log pipeline | Azure Monitor Agent, data collection rules (DCR), Log Analytics workspace, custom log table |
+| Data sources | nginx access logs (custom text log), Azure Activity log |
+| Query language | KQL (Kusto Query Language) |
+| Threat intel | AbuseIPDB |
+| Workload | Ubuntu 24.04 VM, Docker, nginx |
+| Cost control | Azure budget alerts (email + SMS), workspace daily ingestion cap |
+
+---
+
+## 📥 Data sources
+
+### 1. nginx access logs → `WebAccessLogs_CL`
+- nginx originally logged inside Docker, where the Azure agent couldn't read the logs and **recreating the container would erase them.**
+- I backed up 6 days of logs, then recreated the container with a **volume mount** (`-v /opt/nginx-logs:/var/log/nginx`) so logs are written to a file on the VM.
+- A **data collection rule** with a *Custom Text Logs* source sends each line to a custom table, `WebAccessLogs_CL`, which I created with the Azure REST API.
+
+![Agent heartbeat from the VM](screenshots/01-ama-heartbeat.png)
+![nginx log lines arriving in Sentinel, including an /admin/config.php probe](screenshots/02-web-access-logs.png)
+
+### 2. Azure Activity log → `AzureActivity`
+- A subscription **diagnostic setting** sends the Activity log (who created, changed, or deleted what) to the workspace.
+- Test: I tagged a resource group and confirmed the `TAGS/WRITE` event arrived in Sentinel.
+
+![Diagnostic setting sending the Activity log to the workspace](screenshots/00-activity-diagnostic-setting.png)
+![Azure Activity events in Sentinel](screenshots/03-azure-activity.png)
+
+---
+
+## 🔎 Threat hunting with KQL
+
+All queries are in [`queries/`](queries).
+
+### Query 1: Who is hitting the server?
+[`01-top-ips.kql`](queries/01-top-ips.kql) pulls the client IP from each log line, excludes my own visits (using a `let` variable, so my home IP isn't stored in the query), and ranks the busiest sources.
+
+![Top IPs](screenshots/04-hunt-top-ips.png)
+
+**Findings (first 24 hours in Sentinel):**
+- **Repeat visitors:** `91.92.40.12` (23 requests) and `187.108.1.142` (20) were also among the top sources in my manual review of the first week's logs.
+- **Rotating addresses:** IPs from the same network (`216.180.246.x`) appeared with different last numbers on different days. That's one scanner spreading its traffic across many addresses so no single IP looks busy.
+- **A scanner went quiet:** the heaviest source from the first week (`77.90.185.243`, 464 requests) disappeared after Sentinel came online, suggesting that scanning moved to new IPs.
+
+### Query 2: Secrets-hunting probes
+[`02-secrets-probes.kql`](queries/02-secrets-probes.kql) finds requests for sensitive files and shows which paths each IP tried and what the server returned.
+
+![Secrets-hunting probes](screenshots/05-hunt-secrets-probes.png)
+
+**Finding:** `187.108.1.142` requested `/admin/config.php` **19 times**. **Every probe returned 404**, so no file was exposed.
+
+---
+
+## 🌐 Threat intelligence: 187.108.1.142
+
+| | |
+|---|---|
+| AbuseIPDB confidence | **100% (Critical)** |
+| Reports | **3,991** from 475 distinct reporters |
+| Active since | May 24, 2026, and still active (reported within the last hour) |
+| Network | Fixed-line ISP, São Paulo, Brazil |
+| Top categories | Port Scan, Web App Attack, Hacking, Bad Web Bot, Brute-Force |
+
+![AbuseIPDB summary](screenshots/06-abuseipdb-187-108-1-142.png)
+![AbuseIPDB report history](screenshots/07-abuseipdb-history.png)
+
+**Analysis:**
+- A residential/business ISP address usually means a **compromised device in a botnet**, not the attacker's own machine. Blocking the IP helps briefly, but botnets rotate IPs, so detections should target **behavior** (repeated probes), not a fixed IP list.
+- Other defenders report this IP scanning **port 5038** (Asterisk/VoIP management). My network security group only allows port 80, so those attempts were blocked at the network edge. **Sentinel can't see them**, because this lab doesn't collect network flow logs (a cost trade-off; see below).
+
+**Verdict:** True positive, malicious scanning. **Impact: none** (all 404). **Action:** monitor; optional block at the NSG.
+
+---
+
+## 🧩 Problems I hit and how I solved them
+
+| Problem | Cause | Fix |
 |---|---|---|
-| `rg-costguard-core` | Monitoring | Cost export storage, budget, alerts |
-| `rg-costguard-backup` | Backups | Versioned blob storage with lifecycle tiering |
-| `rg-costguard-web` | Website | Ubuntu VM serving the site from an nginx Docker container |
+| Azure agent couldn't read nginx logs | Logs lived inside the Docker container | Backed up logs, recreated the container with a volume mount to a host folder |
+| Defender portal: "Failed to resolve table `WebAccessLogs_CL`" | The Defender portal hadn't picked up the new custom table yet | Ran the same query in the Log Analytics workspace, which recognized it immediately |
+| Activity logs weren't arriving after assigning the Azure Policy | Policy remediation hadn't run yet | Created the diagnostic setting manually. My own Activity logs later showed the policy's remediation **failing with a Conflict** because the setting already existed, so no duplicate was created. |
+| Couldn't save a query in Azure | Saved queries go to a default resource group, and my **tag-enforcement Azure Policy** (from my cost-guardrails project) blocked creating it without the required tag | Saved queries as `.kql` files in this repo instead |
+| KQL syntax error in a regex | In KQL, `@"..."` strings don't treat `\"` as an escape | Wrapped those patterns in single-quoted strings (`@'...'`) |
 
-## Phase 1: Guardrails ✅
-| Feature | What it does for the business | Azure service |
+---
+
+## 💰 Cost
+
+- Sentinel's 31-day free trial had already ended on this workspace, so ingestion is pay-as-you-go. This site's logs are **well under 1 MB a day**, so the cost is pennies a month.
+- **Daily ingestion cap: 0.1 GB** on the workspace, as a hard safety limit.
+- **Budget alerts** at 50%, 80%, and 100% of $10/month, plus a forecast alert, by email and SMS.
+- Azure Activity log ingestion is free in Sentinel.
+
+---
+
+## ⚖️ Trade-offs (and what I'd do in production)
+
+| Decision in this lab | Why | Production approach |
 |---|---|---|
-| Budget alerts | Warns at 50%, 80% and 100% of a $10/month budget, plus a forecast alert, before the bill arrives | Cost Management Budgets |
-| Required cost-category tag | Every resource group must say what it's for, so no spending goes untracked | Azure Policy (deny) |
-| Tag passed down to resources | Every resource inherits its group's category automatically | Azure Policy (modify) + managed identity |
-| Tag inheritance on cost data | Every charge is tied to a business category in reports | Cost Management tag inheritance |
-| Daily cost export | A daily, auditable record of spending kept in the business's own storage | Cost Management Exports + Blob Storage |
-| Automated cleanup | Old export files are deleted after 90 days, so storage costs stay near zero | Storage lifecycle management |
-| Anomaly alerts | Flags unusual spending spikes automatically | Cost Management anomaly alerts |
-| Weekly spending report | A cost summary in the owner's inbox every week | Cost analysis scheduled email |
+| No network flow logs | Extra cost for a demo | Enable VNet/NSG flow logs to see blocked port scans |
+| No Entra ID sign-in logs | Requires an Entra ID P1/P2 license | Collect sign-in and audit logs to detect password spraying and account compromise |
+| Workspace in Central US, VM in East US | Workspace already existed | Keep the workspace in the same region as most monitored resources |
+| HTTP only (port 80) | Demo site with no domain or certificate | HTTPS only, with a WAF in front |
 
-### Proof it works
-**Policy blocks a resource group without a cost category:**
-![Policy deny](docs/screenshots/05-policy-deny-missing-tag.png)
+---
 
-**And allows it once the tag is added:**
-![Policy allow](docs/screenshots/05-policy-allow-with-tag.png)
+## 🗺️ Roadmap
 
-More screenshots are in [`docs/screenshots`](docs/screenshots).
+- [x] Log Analytics workspace + Microsoft Sentinel, managed in the Defender portal
+- [x] Azure Activity log connected
+- [x] nginx access logs collected through the Azure Monitor Agent
+- [x] KQL hunting: top sources and secrets-hunting probes
+- [x] Threat-intel enrichment with AbuseIPDB
+- [ ] Scheduled detection rules mapped to MITRE ATT&CK (T1595.003 Wordlist Scanning; T1562.007 / T1098 for network-rule and role changes)
+- [ ] End-to-end incident investigation in the Defender portal
+- [ ] Workbook (dashboard) for probe trends
 
-## Workloads that generate real cost data ✅
-A cost dashboard needs real spending to show, so I deployed small workloads in separate categories, kept under the $10/month budget.
+---
 
-### Backups
-- Blob storage with **versioning** and **soft delete** (7 days) for blobs and containers
-- Lifecycle rule scoped to `backups/`: **Cool after 30 days → Archive after 90 days → delete after 365 days**, so backup storage gets cheaper as data ages
+## 💻 Skills demonstrated
 
-![Backup lifecycle rule](docs/screenshots/10-backup-lifecycle.png)
-
-### Website
-- Ubuntu Server 24.04 VM (**Standard_B2ats_v2**, free-tier eligible)
-- Bootstrapped with **cloud-init**: installs Docker and runs the official `nginx:alpine` container with the site files mounted **read-only**, and restarts it automatically after a reboot
-- Only **port 80** open; **SSH (22) closed**; SSH key authentication only, no passwords
-- Managed through **Azure Run Command** instead of SSH
-
-![Website running](docs/screenshots/09-website-running.png)
-
-**Real-world observation:** within about 2 minutes of going live, the nginx access logs showed a request from an automated internet scanner (`zgrab`). This confirmed the value of exposing only port 80, closing SSH, and using key-based authentication.
-
-![Docker container running with nginx access logs](docs/screenshots/09-docker-ps.png)
-
-## Security decisions
-- Storage accounts: anonymous access disabled, TLS 1.2 minimum, secure transfer required, soft delete on
-- Lifecycle rules scoped by prefix to only the files they manage (least privilege applies to automation too)
-- Inherit-tag policy uses a system-assigned managed identity with only the Tag Contributor role
-- Website VM: SSH key authentication only, port 22 closed, managed through Run Command; container mounts site files read-only
-
-## Trade-offs (and what I'd change in production)
-| Decision | Why | In production |
-|---|---|---|
-| Storage account key access left on | Some portal features break without it | Disable shared keys and use Entra ID authentication only |
-| Public network access on the export storage account | Keeps Cost Management exports simple | Restrict to selected networks and trusted Azure services, or use a private endpoint |
-| HTTP (80) only on the demo site | Static public page, no sensitive data, no domain for a certificate yet | HTTPS only: a domain, a TLS certificate, and HTTP redirected to HTTPS |
-| Standard VM instead of Spot | The site must stay up for uptime monitoring, and free-tier hours apply to standard VMs | Spot only for interruptible work such as batch jobs |
-| LRS redundancy | Demo data can be regenerated | ZRS or GRS for business-critical data |
-| Built in the portal first | Learn each service before automating it | Deploy everything with Bicep (next phase) |
-
-## Problems I hit and how I solved them
-- **Billing scopes vs. governance scopes:** Azure has a billing hierarchy (billing account → billing profile) separate from the resource hierarchy (management group → subscription → resource group). I kept the project at the subscription scope for consistency with policies and future RBAC.
-- **Finding the tag inheritance setting:** it was in a different place than expected, so I also added an Azure Policy that copies the tag onto each resource. Using both covers cost reports *and* the resources themselves.
-- **Cost views can't group by tag before data exists:** I grouped by service at first and switched to the tag once workloads generated costs.
-- **An export that never saved:** the first export didn't save, and I only found out when I went to delete it. Now I always check for the success message.
-
-### VM deployment blocked: capacity vs. quota
-Deploying the Website VM failed twice, for two different reasons:
-
-| Attempt | What happened | Root cause | Type | Fix |
-|---|---|---|---|---|
-| 1. Standard_B1s | Size shown as retiring / not available, even though BS-family quota was 0 of 10 | Microsoft is retiring B-series v1 for new deployments | **Capacity / availability** | Switched to a current free-tier size (B2ats v2) |
-| 2. Standard_B2ats_v2 | Preflight validation failed with `QuotaExceeded` (Basv2 limit: 0) | New subscription had 0 vCPU quota for the Basv2 and Bpsv2 families; the automatic increase was denied | **Quota** | Opened a support request for 2 Basv2 vCPUs in East US |
-
-![Basv2 family quota at 0 vCPUs in East US](docs/screenshots/11-quota-basv2-zero.png)
-
-**What I learned:** quota is *permission* to use vCPUs in a region; capacity is whether Azure *has* that size available. They produce different errors (`QuotaExceeded` vs. "not available" / `SkuNotAvailable`) and need different fixes. While waiting on approval, I built the Backups workload first so cost data kept accumulating.
-
-**Resolution:** support approved the Basv2 quota increase (2 vCPUs) within two days, and the Website VM deployed successfully.
-
-## Cost
-- **Phase 1 guardrails: $0.** Cost Management, Policy, budgets and alerts are free, and export files are tiny.
-- **Workloads: about $6/month expected.** The VM's compute hours are covered by the free tier; the disk and public IP are the main costs. Backup storage costs cents.
-- The whole project is protected by its own **$10/month budget** with alerts.
-
-## Roadmap
-- [x] Phase 1: budgets, tagging policy, tag inheritance, daily export, anomaly alerts, weekly report
-- [x] Backups workload: versioned blob storage with lifecycle tiering (Cool at 30 days, Archive at 90, delete at 365)
-- [x] Website workload: Ubuntu VM (B2ats v2) serving the site from an nginx Docker container via cloud-init; HTTP only, no SSH port, managed with Run Command
-- [ ] Cost analysis grouped by business category (waiting on a few days of data)
-- [ ] Phase 2: weekly Logic App (managed identity) that summarizes costs by category
-- [ ] Phase 2: Static Web App dashboard in plain business categories
-- [ ] Custom Docker image published to Azure Container Registry
-- [ ] Rebuild everything as Bicep for repeatable deployment
-
-## Skills demonstrated
-Azure Cost Management · Azure Policy · Managed identities · RBAC · Blob Storage security · Lifecycle management · Virtual machines · Quotas and capacity troubleshooting · Docker · cloud-init · Network security groups · FinOps · Governance and tagging strategy · Technical documentation
+Microsoft Sentinel | Microsoft Defender portal | KQL | Threat Hunting | Threat Intelligence | Log Analytics | Azure Monitor Agent | Data Collection Rules | Azure Activity Logs | Docker | Linux | MITRE ATT&CK | SOC Analysis | Cost Management
