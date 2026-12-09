@@ -1,4 +1,4 @@
-# 🛡️ Azure Sentinel SIEM Lab
+﻿# 🛡️ Azure Sentinel SIEM Lab
 
 A working **Microsoft Sentinel** SIEM that monitors a live, internet-facing Azure VM. Real bots hit this server every day. This lab collects their traffic, hunts through it with **KQL**, detects the behavior with **MITRE ATT&CK**-mapped analytics rules, investigates and closes real incidents, and **automatically triages and enriches** new incidents with threat intelligence (SOAR).
 
@@ -163,7 +163,6 @@ Every incident was assigned, verified against evidence, documented with closing 
 | 4–5 | Role assignments | My own role assignments while setting up the playbook's permissions. Rule #2 caught them, which confirmed the T1098.003 logic works. | Benign positive (security testing) |
 | 6 | Secrets probing from `77.90.185.243` (again) | The same scanner's third burst since Dec 1. Auto-triaged and enriched by the playbook. No impact. | **True positive**, no impact |
 
-![Incident attack graph](screenshots/10-incident-nsg-change.png)
 ![Closed incident with closing notes](screenshots/11-incident-closed.png)
 ![Closed true-positive incident](screenshots/16-incident-2-closed.png)
 ![Incident queue](screenshots/17-cases-queue.png)
@@ -188,7 +187,6 @@ When an incident is created by either of my analytics rules, it automatically:
 4. Runs the enrichment playbook
 
 ![Automation rule](screenshots/15-automation-rule-with-playbook.png)
-![Auto-triaged incident](screenshots/13-auto-triaged-incident.png)
 
 **2. Playbook: `pb-enrich-ip-abuseipdb` (Azure Logic Apps)**
 
